@@ -818,21 +818,26 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
 
 
     final void close(Http2Exception http2Exception) {
-        if (http2Exception instanceof StreamException) {
+        if (http2Exception instanceof ConnectionException) {
+            handler.closeConnection(http2Exception);
+        } else {
             try {
                 StreamException se = (StreamException) http2Exception;
-                if (log.isTraceEnabled()) {
-                    log.trace(sm.getString("stream.reset.send", getConnectionId(), getIdAsString(), se.getError()));
-                }
+                // se may be null when the clean-up is required without sending the reset
+                if (se != null) {
+                    if (log.isTraceEnabled()) {
+                        log.trace(sm.getString("stream.reset.send", getConnectionId(), getIdAsString(), se.getError()));
+                    }
 
-                // Need to update state atomically with the sending of the RST
-                // frame else other threads currently working with this stream
-                // may see the state change and send a RST frame before the RST
-                // frame triggered by this thread. If that happens the client
-                // may see out of order RST frames which may hard to follow if
-                // the client is unaware the RST frames may be received out of
-                // order.
-                handler.sendStreamReset(state, se);
+                    // Need to update state atomically with the sending of the RST
+                    // frame else other threads currently working with this stream
+                    // may see the state change and send a RST frame before the RST
+                    // frame triggered by this thread. If that happens the client
+                    // may see out of order RST frames which may hard to follow if
+                    // the client is unaware the RST frames may be received out of
+                    // order.
+                    handler.sendStreamReset(state, se);
+                }
 
                 cancelAllocationRequests();
                 inputBuffer.swallowUnread();
@@ -842,10 +847,10 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
                                 Http2Error.PROTOCOL_ERROR, ioe);
                 handler.closeConnection(ce);
             }
-        } else {
-            handler.closeConnection(http2Exception);
         }
         replace();
+        // If processing of this stream has not started, it never will
+        handler.discardQueuedStream(this);
     }
 
 
@@ -886,6 +891,16 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
      * should be sufficient) but it is implemented as precaution along with the WARN level logging.
      */
     final void recycle() {
+        recycle(true);
+    }
+
+
+    /*
+     * As recycle() but the request and response are only added to the pool for re-use if reuseRequestAndResponse is
+     * true. The Http2UpgradeHandler calls this (with false) for a stream that is discarded from the queue of streams
+     * waiting to be processed before a StreamProcessor started to process it.
+     */
+    final void recycle(boolean reuseRequestAndResponse) {
         if (recycled) {
             log.warn(sm.getString("stream.recycle.duplicate", getConnectionId(), getIdAsString()));
             return;
@@ -902,7 +917,9 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
         }
         coyoteRequest.recycle();
         coyoteResponse.recycle();
-        handler.getProtocol().pushRequestAndResponse(coyoteRequest);
+        if (reuseRequestAndResponse) {
+            handler.getProtocol().pushRequestAndResponse(coyoteRequest);
+        }
     }
 
 
