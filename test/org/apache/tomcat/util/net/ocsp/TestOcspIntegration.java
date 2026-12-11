@@ -40,6 +40,7 @@ import java.security.cert.TrustAnchor;
 import java.security.cert.X509CertSelector;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Date;
 import java.util.EnumSet;
@@ -168,6 +169,28 @@ public class TestOcspIntegration extends TomcatBaseTest {
                 () -> testOCSP(OCSP_SERVER_CERT_GOOD_RESPONSE, true, false));
     }
 
+    @Test(expected = SSLHandshakeException.class)
+    public void testOcspHttpError_ServerVerifiesClientCertificateOnly() throws Exception {
+        // The body is a valid "good" response but the HTTP status is not 200 so it must not be trusted
+        testOCSPWithClientResponder(OCSP_CLIENT_CERT_GOOD_RESPONSE, HttpServletResponse.SC_INTERNAL_SERVER_ERROR, 0,
+                () -> testOCSP(OCSP_SERVER_CERT_GOOD_RESPONSE, true, false));
+    }
+
+    @Test(expected = SSLHandshakeException.class)
+    public void testOcspResponseTooLarge_ServerVerifiesClientCertificateOnly() throws Exception {
+        // A valid "good" response padded so the HTTP response exceeds the 100KB limit
+        testOCSPWithClientResponder(OCSP_CLIENT_CERT_GOOD_RESPONSE, HttpServletResponse.SC_OK, 128 * 1024,
+                () -> testOCSP(OCSP_SERVER_CERT_GOOD_RESPONSE, true, false));
+    }
+
+    @Test
+    public void testOcspResponseWithinSizeLimit_ServerVerifiesClientCertificateOnly() throws Exception {
+        // A valid "good" response padded so the HTTP response is large but still within the 100KB limit
+        testOCSPWithClientResponder(OCSP_CLIENT_CERT_GOOD_RESPONSE, HttpServletResponse.SC_OK, 64 * 1024,
+                () -> Assert.assertEquals(HttpServletResponse.SC_OK,
+                        testOCSP(OCSP_SERVER_CERT_GOOD_RESPONSE, true, false)));
+    }
+
     @Test
     public void testOcsp_NoVerification() throws Exception {
         testOCSPWithClientResponder(OCSP_CLIENT_CERT_REVOKED_RESPONSE, () -> Assert
@@ -189,11 +212,17 @@ public class TestOcspIntegration extends TomcatBaseTest {
 
     private void testOCSPWithClientResponder(String clientResponsePath, TestOCSPAction testOCSPAction)
             throws Exception {
+        testOCSPWithClientResponder(clientResponsePath, HttpServletResponse.SC_OK, 0, testOCSPAction);
+    }
+
+    private void testOCSPWithClientResponder(String clientResponsePath, int httpStatus, int paddingLength,
+            TestOCSPAction testOCSPAction) throws Exception {
         final int ocspResponderPortForClient = 8889;
         Assume.assumeTrue("Port " + ocspResponderPortForClient + " is not available.",
                 isPortAvailable(ocspResponderPortForClient));
         try (FakeOcspResponder fakeOcspResponder = new FakeOcspResponder(
-                Files.readAllBytes(new File(getPath(clientResponsePath)).toPath()), ocspResponderPortForClient)) {
+                Files.readAllBytes(new File(getPath(clientResponsePath)).toPath()), ocspResponderPortForClient,
+                httpStatus, paddingLength)) {
             fakeOcspResponder.start();
             testOCSPAction.execute();
         }
@@ -344,21 +373,30 @@ public class TestOcspIntegration extends TomcatBaseTest {
 
     private static class FakeOcspResponder implements Closeable {
         private final byte[] ocspResponse;
+        private final int httpStatus;
+        private final int paddingLength;
         private HttpServer server;
         private int port;
 
         FakeOcspResponder(byte[] ocspResponse, int port) {
+            this(ocspResponse, port, HttpServletResponse.SC_OK, 0);
+        }
+
+        FakeOcspResponder(byte[] ocspResponse, int port, int httpStatus, int paddingLength) {
             this.ocspResponse = ocspResponse;
             this.port = port;
+            this.httpStatus = httpStatus;
+            this.paddingLength = paddingLength;
         }
 
         void start() throws IOException {
             server = HttpServer.create(new InetSocketAddress("127.0.0.1", port), 0);
             server.createContext("/ocsp", httpExchange -> {
-                byte[] body = ocspResponse;
+                // Any padding (zero bytes) is appended after the DER encoded OCSP response
+                byte[] body = Arrays.copyOf(ocspResponse, ocspResponse.length + paddingLength);
                 Headers headers = httpExchange.getResponseHeaders();
                 headers.add("Content-Type", "application/ocsp-response");
-                httpExchange.sendResponseHeaders(HttpServletResponse.SC_OK, body.length);
+                httpExchange.sendResponseHeaders(httpStatus, body.length);
                 try (OutputStream os = httpExchange.getResponseBody()) {
                     os.write(body);
                 }
